@@ -1,0 +1,222 @@
+package com.yonatan.ai
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.ContactsContract
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.telecom.TelecomManager
+import java.util.Locale
+
+class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
+
+    companion object {
+        var onText: ((String, String) -> Unit)? = null
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var recognizer: SpeechRecognizer
+    private lateinit var tts: TextToSpeech
+    private var ttsReady = false
+    private var cpuLock: PowerManager.WakeLock? = null
+    private val skip = setOf("ደውል", "ደውልልኝ", "ደውልለት", "ደውልላት", "ለ", "call", "ስልክ")
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onCreate() {
+        super.onCreate()
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel("yonatan", "YONATAN AI", NotificationManager.IMPORTANCE_LOW)
+        )
+        val n = Notification.Builder(this, "yonatan")
+            .setContentTitle("YONATAN AI")
+            .setContentText("እየሰማሁ ነው")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .build()
+        if (Build.VERSION.SDK_INT >= 30) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(1, n)
+        }
+
+        val pm = getSystemService(PowerManager::class.java)
+        cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "yonatan:cpu")
+        cpuLock?.acquire()
+
+        tts = TextToSpeech(this, this)
+        recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer.setRecognitionListener(this)
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val r = tts.setLanguage(Locale.forLanguageTag("am-ET"))
+            ttsReady = r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    listen()
+                }
+
+                override fun onError(utteranceId: String?) {
+                    listen()
+                }
+            })
+        }
+        listen()
+    }
+
+    private fun listen() {
+        handler.post {
+            val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "am-ET")
+            i.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            recognizer.startListening(i)
+        }
+    }
+
+    override fun onReadyForSpeech(params: Bundle?) {}
+    override fun onBeginningOfSpeech() {}
+    override fun onRmsChanged(rmsdB: Float) {}
+    override fun onBufferReceived(buffer: ByteArray?) {}
+    override fun onEndOfSpeech() {}
+    override fun onPartialResults(partialResults: Bundle?) {}
+    override fun onEvent(eventType: Int, params: Bundle?) {}
+
+    override fun onError(error: Int) {
+        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) return
+        recognizer.cancel()
+        handler.postDelayed({ listen() }, 800)
+    }
+
+    override fun onResults(results: Bundle?) {
+        val text = results
+            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            ?.firstOrNull()
+        if (text.isNullOrBlank()) {
+            listen()
+        } else {
+            handle(text)
+        }
+    }
+
+    private fun has(t: String, vararg w: String): Boolean = w.any { t.contains(it) }
+
+    private fun handle(text: String) {
+        val t = text.trim().lowercase()
+        val words = t.split(" ").toSet()
+        val screen = has(t, "ስክሪን", "ስክሬን", "screen")
+        val off = "off" in words || has(t, "አጥፋ", "ኦፍ", "ዝጋ")
+        val on = "on" in words || has(t, "አብራ", "ኦን")
+        when {
+            screen && off -> screenOff(text)
+            screen && on -> screenOn(text)
+            has(t, "ደውል", "call") -> doCall(text, t)
+            else -> say(text, "አልገባኝም፣ እባክህ ድገመው")
+        }
+    }
+
+    private fun screenOff(heard: String) {
+        val dpm = getSystemService(DevicePolicyManager::class.java)
+        val admin = ComponentName(this, AdminReceiver::class.java)
+        if (dpm.isAdminActive(admin)) {
+            say(heard, "ስክሪን ጠፍቷል")
+            dpm.lockNow()
+        } else {
+            say(heard, "የአስተዳዳሪ ፍቃድ አልተሰጠም")
+        }
+    }
+
+    private fun screenOn(heard: String) {
+        val pm = getSystemService(PowerManager::class.java)
+        @Suppress("DEPRECATION")
+        val wl = pm.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                PowerManager.ON_AFTER_RELEASE,
+            "yonatan:screen"
+        )
+        wl.acquire(5000)
+        say(heard, "ስክሪን በርቷል")
+    }
+
+    private fun findNumber(name: String): String? {
+        return try {
+            val c = contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+                arrayOf("%$name%"),
+                null
+            )
+            c?.use { if (it.moveToFirst()) it.getString(0) else null }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun doCall(heard: String, t: String) {
+        var number: String? = null
+        val digits = t.filter { it.isDigit() || it == '+' }
+        if (digits.length >= 7) number = digits
+        if (number == null) {
+            for (w in t.split(" ")) {
+                if (w.length < 2 || w in skip) continue
+                number = findNumber(w)
+                if (number == null && w.startsWith("ለ") && w.length > 2) {
+                    number = findNumber(w.substring(1))
+                }
+                if (number != null) break
+            }
+        }
+        if (number == null) {
+            say(heard, "ቁጥሩን አላገኘሁም")
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            say(heard, "የጥሪ ፍቃድ የለም")
+            return
+        }
+        say(heard, "እደውላለሁ")
+        val tm = getSystemService(TelecomManager::class.java)
+        tm.placeCall(Uri.fromParts("tel", number, null), Bundle())
+    }
+
+    private fun say(heard: String, reply: String) {
+        onText?.invoke(heard, reply)
+        if (ttsReady) {
+            tts.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "y")
+        } else {
+            handler.postDelayed({ listen() }, 1500)
+        }
+    }
+
+    override fun onDestroy() {
+        recognizer.destroy()
+        tts.shutdown()
+        cpuLock?.release()
+        super.onDestroy()
+    }
+}

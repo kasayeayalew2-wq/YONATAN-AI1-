@@ -1,0 +1,87 @@
+package com.yonatan.ai
+
+import android.Manifest
+import android.app.Activity
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.Gravity
+import android.widget.TextView
+
+class MainActivity : Activity() {
+
+    private lateinit var tv: TextView
+    private var askedPerm = false
+    private var askedAdmin = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        tv = TextView(this)
+        tv.textSize = 28f
+        tv.gravity = Gravity.CENTER
+        tv.setPadding(40, 40, 40, 40)
+        tv.text = "YONATAN AI"
+        setContentView(tv)
+
+        YonatanService.onText = { heard, reply ->
+            runOnUiThread { tv.text = "ሰማሁ:\n$heard\n\nመልስ:\n$reply" }
+        }
+        step()
+    }
+
+    private fun needed(): List<String> {
+        val l = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_CONTACTS
+        )
+        if (Build.VERSION.SDK_INT >= 33) {
+            l.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        return l
+    }
+
+    private fun step() {
+        val missing = needed().filter {
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty() && !askedPerm) {
+            askedPerm = true
+            requestPermissions(missing.toTypedArray(), 1)
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            tv.text = "የማይክሮፎን ፍቃድ ያስፈልጋል። አፑን እንደገና ክፈት።"
+            return
+        }
+        val dpm = getSystemService(DevicePolicyManager::class.java)
+        val admin = ComponentName(this, AdminReceiver::class.java)
+        if (!dpm.isAdminActive(admin) && !askedAdmin) {
+            askedAdmin = true
+            val i = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+            i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin)
+            startActivityForResult(i, 2)
+            return
+        }
+        tv.text = "YONATAN AI እየሰማ ነው"
+        startForegroundService(Intent(this, YonatanService::class.java))
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        step()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        step()
+    }
+}
