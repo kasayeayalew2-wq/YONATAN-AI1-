@@ -9,25 +9,55 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.TextView
 
 class MainActivity : Activity() {
 
     private lateinit var tv: TextView
+    private lateinit var btn: Button
     private var askedPerm = false
     private var askedAdmin = false
 
+    private fun label(): String {
+        return if (YonatanService.lang == "am-ET") {
+            "ቋንቋ: አማርኛ (ለመቀየር ንካ)"
+        } else {
+            "Language: English (tap to change)"
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.gravity = Gravity.CENTER
+        box.setPadding(40, 40, 40, 40)
+
         tv = TextView(this)
         tv.textSize = 28f
         tv.gravity = Gravity.CENTER
-        tv.setPadding(40, 40, 40, 40)
         tv.text = "YONATAN AI"
-        setContentView(tv)
 
-        YonatanService.onText = { heard, reply ->
-            runOnUiThread { tv.text = "ሰማሁ:\n$heard\n\nመልስ:\n$reply" }
+        btn = Button(this)
+        btn.textSize = 20f
+        btn.text = label()
+        btn.setOnClickListener {
+            YonatanService.lang = if (YonatanService.lang == "am-ET") "en-US" else "am-ET"
+            btn.text = label()
+        }
+
+        box.addView(tv)
+        box.addView(btn)
+        setContentView(box)
+
+        YonatanService.onText = { heard, status ->
+            runOnUiThread {
+                tv.text = "ሰማሁ:\n$heard\n\n$status"
+                btn.text = label()
+            }
         }
         step()
     }
@@ -66,7 +96,7 @@ class MainActivity : Activity() {
             startActivityForResult(i, 2)
             return
         }
-        tv.text = "YONATAN AI እየሰማ ነው"
+        tv.text = "YONATAN AI እየጀመረ ነው..."
         startForegroundService(Intent(this, YonatanService::class.java))
     }
 

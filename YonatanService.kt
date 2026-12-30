@@ -29,6 +29,7 @@ import java.util.Locale
 class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
 
     companion object {
+        var lang = "am-ET"
         var onText: ((String, String) -> Unit)? = null
     }
 
@@ -36,12 +37,18 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     private lateinit var recognizer: SpeechRecognizer
     private lateinit var tts: TextToSpeech
     private var ttsReady = false
+    private var available = true
+    private var lastHeard = ""
     private var cpuLock: PowerManager.WakeLock? = null
     private val skip = setOf("ደውል", "ደውልልኝ", "ደውልለት", "ደውልላት", "ለ", "call", "ስልክ")
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    private fun status(s: String) {
+        onText?.invoke(lastHeard, s)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -64,9 +71,12 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "yonatan:cpu")
         cpuLock?.acquire()
 
+        available = SpeechRecognizer.isRecognitionAvailable(this)
         tts = TextToSpeech(this, this)
-        recognizer = SpeechRecognizer.createSpeechRecognizer(this)
-        recognizer.setRecognitionListener(this)
+        if (available) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer.setRecognitionListener(this)
+        }
     }
 
     override fun onInit(status: Int) {
@@ -84,31 +94,76 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
                 }
             })
         }
-        listen()
+        if (available) {
+            listen()
+        } else {
+            status("በዚህ ታብሌት ላይ የድምፅ መለያ አገልግሎት (Google) የለም")
+        }
     }
 
     private fun listen() {
         handler.post {
+            if (!available) return@post
             val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "am-ET")
-            i.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+            i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             recognizer.startListening(i)
         }
     }
 
-    override fun onReadyForSpeech(params: Bundle?) {}
-    override fun onBeginningOfSpeech() {}
+    private fun errName(e: Int): String {
+        return when (e) {
+            SpeechRecognizer.ERROR_AUDIO -> "AUDIO (ማይክ ችግር)"
+            SpeechRecognizer.ERROR_CLIENT -> "CLIENT"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "PERMISSION (ፍቃድ የለም)"
+            SpeechRecognizer.ERROR_NETWORK -> "NETWORK (ኢንተርኔት)"
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "NETWORK_TIMEOUT"
+            SpeechRecognizer.ERROR_NO_MATCH -> "NO_MATCH (ሰማሁ ግን አልገባኝም)"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "BUSY"
+            SpeechRecognizer.ERROR_SERVER -> "SERVER"
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "SPEECH_TIMEOUT (ድምፅ አልሰማሁም)"
+            12 -> "LANGUAGE_NOT_SUPPORTED (ቋንቋው አይደገፍም)"
+            13 -> "LANGUAGE_UNAVAILABLE (ቋንቋው አልወረደም)"
+            else -> "ኮድ $e"
+        }
+    }
+
+    override fun onReadyForSpeech(params: Bundle?) {
+        status("ዝግጁ ነኝ፣ ተናገር ($lang)")
+    }
+
+    override fun onBeginningOfSpeech() {
+        status("ድምፅ ሰማሁ...")
+    }
+
     override fun onRmsChanged(rmsdB: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
     override fun onEndOfSpeech() {}
-    override fun onPartialResults(partialResults: Bundle?) {}
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
+    override fun onPartialResults(partialResults: Bundle?) {
+        val t = partialResults
+            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            ?.firstOrNull()
+        if (!t.isNullOrBlank()) status("እየሰማሁ: $t")
+    }
+
     override fun onError(error: Int) {
-        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) return
+        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            status("ስህተት: ማይክ ፍቃድ የለም")
+            return
+        }
         recognizer.cancel()
-        handler.postDelayed({ listen() }, 800)
+        if (error == 12 || error == 13) {
+            lang = "en-US"
+            status("ስህተት: ${errName(error)}። ወደ English ቀየርኩ")
+            handler.postDelayed({ listen() }, 1500)
+            return
+        }
+        status("ስህተት: ${errName(error)}")
+        handler.postDelayed({ listen() }, 1200)
     }
 
     override fun onResults(results: Bundle?) {
@@ -118,6 +173,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         if (text.isNullOrBlank()) {
             listen()
         } else {
+            lastHeard = text
             handle(text)
         }
     }
@@ -214,7 +270,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     }
 
     override fun onDestroy() {
-        recognizer.destroy()
+        if (available) recognizer.destroy()
         tts.shutdown()
         cpuLock?.release()
         super.onDestroy()
