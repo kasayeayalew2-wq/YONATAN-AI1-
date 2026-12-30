@@ -6,9 +6,13 @@ import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.Gravity
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -19,6 +23,7 @@ class MainActivity : Activity() {
     private lateinit var btn: Button
     private var askedPerm = false
     private var askedAdmin = false
+    private var askedBattery = false
 
     private fun label(): String {
         return if (YonatanService.lang == "am-ET") {
@@ -28,8 +33,13 @@ class MainActivity : Activity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        )
 
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
@@ -37,7 +47,7 @@ class MainActivity : Activity() {
         box.setPadding(40, 40, 40, 40)
 
         tv = TextView(this)
-        tv.textSize = 28f
+        tv.textSize = 22f
         tv.gravity = Gravity.CENTER
         tv.text = "YONATAN AI"
 
@@ -55,7 +65,7 @@ class MainActivity : Activity() {
 
         YonatanService.onText = { heard, status ->
             runOnUiThread {
-                tv.text = "ሰማሁ:\n$heard\n\n$status"
+                tv.text = "ሰማሁ:\n$heard\n\n$status\n\n— ታሪክ —\n${YonatanService.logText}"
                 btn.text = label()
             }
         }
@@ -94,6 +104,14 @@ class MainActivity : Activity() {
             val i = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
             i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin)
             startActivityForResult(i, 2)
+            return
+        }
+        val pm = getSystemService(PowerManager::class.java)
+        if (!pm.isIgnoringBatteryOptimizations(packageName) && !askedBattery) {
+            askedBattery = true
+            val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+            i.data = Uri.parse("package:$packageName")
+            startActivityForResult(i, 3)
             return
         }
         tv.text = "YONATAN AI እየጀመረ ነው..."

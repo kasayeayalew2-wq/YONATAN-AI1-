@@ -4,10 +4,14 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.app.admin.DevicePolicyManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
@@ -24,12 +28,15 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.telecom.TelecomManager
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
 
     companion object {
         var lang = "am-ET"
+        var logText = ""
         var onText: ((String, String) -> Unit)? = null
     }
 
@@ -39,15 +46,48 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     private var ttsReady = false
     private var available = true
     private var lastHeard = ""
+    private var lastStatus = ""
+    private var lastEvent = 0L
+    private val logBuf = ArrayList<String>()
     private var cpuLock: PowerManager.WakeLock? = null
     private val skip = setOf("ደውል", "ደውልልኝ", "ደውልለት", "ደውልላት", "ለ", "call", "ስልክ")
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                note("ስክሪን ጠፋ")
+            } else if (intent?.action == Intent.ACTION_SCREEN_ON) {
+                note("ስክሪን በራ")
+            }
+            handler.postDelayed({ restartRecognizer() }, 1500)
+        }
+    }
+
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (available && System.currentTimeMillis() - lastEvent > 30000) {
+                note("ዝም አለ፣ እንደገና አስጀመርኩ")
+                restartRecognizer()
+            }
+            handler.postDelayed(this, 15000)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     private fun status(s: String) {
+        lastStatus = s
         onText?.invoke(lastHeard, s)
+    }
+
+    private fun note(s: String) {
+        val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        logBuf.add("$t $s")
+        while (logBuf.size > 8) logBuf.removeAt(0)
+        logText = logBuf.joinToString("\n")
+        onText?.invoke(lastHeard, lastStatus)
     }
 
     override fun onCreate() {
@@ -77,6 +117,12 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
             recognizer = SpeechRecognizer.createSpeechRecognizer(this)
             recognizer.setRecognitionListener(this)
         }
+        lastEvent = System.currentTimeMillis()
+
+        val f = IntentFilter()
+        f.addAction(Intent.ACTION_SCREEN_OFF)
+        f.addAction(Intent.ACTION_SCREEN_ON)
+        registerReceiver(screenReceiver, f)
     }
 
     override fun onInit(status: Int) {
@@ -96,9 +142,22 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         }
         if (available) {
             listen()
+            handler.postDelayed(watchdog, 15000)
         } else {
             status("በዚህ ታብሌት ላይ የድምፅ መለያ አገልግሎት (Google) የለም")
         }
+    }
+
+    private fun restartRecognizer() {
+        if (!available) return
+        try {
+            recognizer.destroy()
+        } catch (e: Exception) {
+        }
+        recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer.setRecognitionListener(this)
+        lastEvent = System.currentTimeMillis()
+        listen()
     }
 
     private fun listen() {
@@ -131,6 +190,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     }
 
     override fun onReadyForSpeech(params: Bundle?) {
+        lastEvent = System.currentTimeMillis()
         status("ዝግጁ ነኝ፣ ተናገር ($lang)")
     }
 
@@ -151,22 +211,29 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     }
 
     override fun onError(error: Int) {
+        lastEvent = System.currentTimeMillis()
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            note("ማይክ ፍቃድ የለም")
             status("ስህተት: ማይክ ፍቃድ የለም")
             return
         }
         recognizer.cancel()
         if (error == 12 || error == 13) {
             lang = "en-US"
+            note("ቋንቋ ስህተት ${errName(error)} → English")
             status("ስህተት: ${errName(error)}። ወደ English ቀየርኩ")
             handler.postDelayed({ listen() }, 1500)
             return
+        }
+        if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+            note("ስህተት ${errName(error)}")
         }
         status("ስህተት: ${errName(error)}")
         handler.postDelayed({ listen() }, 1200)
     }
 
     override fun onResults(results: Bundle?) {
+        lastEvent = System.currentTimeMillis()
         val text = results
             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()
@@ -174,6 +241,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
             listen()
         } else {
             lastHeard = text
+            note("ሰማሁ: $text")
             handle(text)
         }
     }
@@ -206,6 +274,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     }
 
     private fun screenOn(heard: String) {
+        note("ስክሪን አብራ ትእዛዝ ደረሰ")
         val pm = getSystemService(PowerManager::class.java)
         @Suppress("DEPRECATION")
         val wl = pm.newWakeLock(
@@ -214,8 +283,37 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
                 PowerManager.ON_AFTER_RELEASE,
             "yonatan:screen"
         )
-        wl.acquire(5000)
+        wl.acquire(10000)
+        wakeByNotification()
         say(heard, "ስክሪን በርቷል")
+    }
+
+    private fun wakeByNotification() {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel("yonatan_wake", "Wake", NotificationManager.IMPORTANCE_HIGH)
+            )
+            val open = Intent(this, MainActivity::class.java)
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            val pi = PendingIntent.getActivity(
+                this, 0, open,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = Notification.Builder(this, "yonatan_wake")
+                .setContentTitle("YONATAN AI")
+                .setContentText("ስክሪን ይበራል")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setCategory(Notification.CATEGORY_ALARM)
+                .setFullScreenIntent(pi, true)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(2, n)
+            handler.postDelayed({ nm.cancel(2) }, 6000)
+            note("የማብራት ማሳወቂያ ተላከ")
+        } catch (e: Exception) {
+            note("የማብራት ስህተት: ${e.message}")
+        }
     }
 
     private fun findNumber(name: String): String? {
@@ -261,7 +359,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     }
 
     private fun say(heard: String, reply: String) {
-        onText?.invoke(heard, reply)
+        status(reply)
         if (ttsReady) {
             tts.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "y")
         } else {
@@ -270,6 +368,11 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     }
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        try {
+            unregisterReceiver(screenReceiver)
+        } catch (e: Exception) {
+        }
         if (available) recognizer.destroy()
         tts.shutdown()
         cpuLock?.release()
