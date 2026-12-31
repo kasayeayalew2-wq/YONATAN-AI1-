@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -28,8 +29,10 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.telecom.TelecomManager
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -54,6 +57,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     private var lastStatus = ""
     private var lastEvent = 0L
     private var speakSeq = 0
+    private var player: MediaPlayer? = null
 
     @Volatile
     private var speaking = false
@@ -61,8 +65,12 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     @Volatile
     private var thinking = false
 
+    @Volatile
+    private var ttsErr = ""
+
     private val history = ArrayList<Pair<String, String>>()
     private val models = listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash")
+    private val ttsModels = listOf("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts")
     private val logBuf = ArrayList<String>()
     private var cpuLock: PowerManager.WakeLock? = null
     private val skip = setOf("ደውል", "ደውልልኝ", "ደውልለት", "ደውልላት", "ለ", "call", "ስልክ")
@@ -91,6 +99,11 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    private fun apiKey(): String {
+        return getSharedPreferences("yonatan", Context.MODE_PRIVATE)
+            .getString("gemini_key", "") ?: ""
+    }
 
     private fun refresh() {
         onText?.invoke(lastHeard, "መልስ:\n$lastReply\n\n[$lastStatus]")
@@ -161,7 +174,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
                 }
             })
         }
-        note(if (ttsReady) "የአማርኛ ድምፅ አለ" else "የአማርኛ ድምፅ የለም፣ መልስ በጽሑፍ ብቻ")
+        note(if (ttsReady) "የታብሌቱ አማርኛ ድምፅ አለ" else "የታብሌቱ አማርኛ ድምፅ የለም፣ የGemini ድምፅ እጠቀማለሁ")
         if (available) {
             listen()
             handler.postDelayed(watchdog, 15000)
@@ -285,9 +298,32 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         }
     }
 
+    private fun postJson(model: String, key: String, body: JSONObject): Pair<Int, String> {
+        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+        val c = url.openConnection() as HttpURLConnection
+        c.requestMethod = "POST"
+        c.connectTimeout = 15000
+        c.readTimeout = 40000
+        c.doOutput = true
+        c.setRequestProperty("Content-Type", "application/json")
+        c.setRequestProperty("x-goog-api-key", key)
+        c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        val code = c.responseCode
+        val stream = if (code in 200..299) c.inputStream else c.errorStream
+        val resp = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        return Pair(code, resp)
+    }
+
+    private fun errMessage(resp: String): String {
+        return try {
+            JSONObject(resp).getJSONObject("error").getString("message")
+        } catch (e: Exception) {
+            resp
+        }
+    }
+
     private fun chat(text: String) {
-        val key = getSharedPreferences("yonatan", Context.MODE_PRIVATE)
-            .getString("gemini_key", "") ?: ""
+        val key = apiKey()
         if (key.isBlank()) {
             say(text, "የGemini ቁልፍ አልገባም። በአፑ ውስጥ ቁልፉን ለጥፈህ አስቀምጥ።")
             return
@@ -343,18 +379,9 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         var lastErr = "ስህተት"
         for (model in models) {
             try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-                val c = url.openConnection() as HttpURLConnection
-                c.requestMethod = "POST"
-                c.connectTimeout = 15000
-                c.readTimeout = 30000
-                c.doOutput = true
-                c.setRequestProperty("Content-Type", "application/json")
-                c.setRequestProperty("x-goog-api-key", key)
-                c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                val code = c.responseCode
-                val stream = if (code in 200..299) c.inputStream else c.errorStream
-                val resp = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                val r = postJson(model, key, body)
+                val code = r.first
+                val resp = r.second
                 if (code in 200..299) {
                     val parts = JSONObject(resp)
                         .getJSONArray("candidates")
@@ -369,12 +396,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
                     if (t.isNotEmpty()) return Pair(true, t)
                     lastErr = "ባዶ መልስ መጣ ($model)"
                 } else {
-                    var msg = resp
-                    try {
-                        msg = JSONObject(resp).getJSONObject("error").getString("message")
-                    } catch (e: Exception) {
-                    }
-                    lastErr = "ስህተት $code: ${msg.take(160)}"
+                    lastErr = "ስህተት $code: ${errMessage(resp).take(160)}"
                     if (code == 400 || code == 401 || code == 403) return Pair(false, lastErr)
                 }
             } catch (e: Exception) {
@@ -382,6 +404,114 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
             }
         }
         return Pair(false, lastErr)
+    }
+
+    private fun ttsGemini(key: String, text: String): ByteArray? {
+        val clean = text.replace(Regex("[*#_`]"), "")
+        val body = JSONObject()
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", clean)))
+                )
+            )
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("responseModalities", JSONArray().put("AUDIO"))
+                    .put(
+                        "speechConfig",
+                        JSONObject().put("voiceConfig", JSONObject().put("voice", "Kore"))
+                    )
+            )
+        ttsErr = "ድምፅ ስህተት"
+        for (model in ttsModels) {
+            try {
+                val r = postJson(model, key, body)
+                if (r.first in 200..299) {
+                    val data = JSONObject(r.second)
+                        .getJSONArray("candidates")
+                        .getJSONObject(0)
+                        .getJSONObject("content")
+                        .getJSONArray("parts")
+                        .getJSONObject(0)
+                        .getJSONObject("inlineData")
+                        .getString("data")
+                    return ensureWav(Base64.decode(data, Base64.DEFAULT))
+                } else {
+                    ttsErr = "ድምፅ ስህተት ${r.first}: ${errMessage(r.second).take(120)}"
+                }
+            } catch (e: Exception) {
+                ttsErr = "ድምፅ ስህተት: ${e.message}"
+            }
+        }
+        return null
+    }
+
+    private fun ensureWav(b: ByteArray): ByteArray {
+        if (b.size > 4 &&
+            b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() &&
+            b[2] == 'F'.code.toByte() && b[3] == 'F'.code.toByte()
+        ) {
+            return b
+        }
+        val rate = 24000
+        val ch = 1
+        val bits = 16
+        val out = ByteArray(44 + b.size)
+        fun w32(o: Int, v: Int) {
+            out[o] = v.toByte()
+            out[o + 1] = (v shr 8).toByte()
+            out[o + 2] = (v shr 16).toByte()
+            out[o + 3] = (v shr 24).toByte()
+        }
+        fun w16(o: Int, v: Int) {
+            out[o] = v.toByte()
+            out[o + 1] = (v shr 8).toByte()
+        }
+        "RIFF".toByteArray(Charsets.US_ASCII).copyInto(out, 0)
+        w32(4, 36 + b.size)
+        "WAVE".toByteArray(Charsets.US_ASCII).copyInto(out, 8)
+        "fmt ".toByteArray(Charsets.US_ASCII).copyInto(out, 12)
+        w32(16, 16)
+        w16(20, 1)
+        w16(22, ch)
+        w32(24, rate)
+        w32(28, rate * ch * bits / 8)
+        w16(32, ch * bits / 8)
+        w16(34, bits)
+        "data".toByteArray(Charsets.US_ASCII).copyInto(out, 36)
+        w32(40, b.size)
+        b.copyInto(out, 44)
+        return out
+    }
+
+    private fun playWav(bytes: ByteArray) {
+        try {
+            val f = File(cacheDir, "reply.wav")
+            f.writeBytes(bytes)
+            player?.release()
+            val mp = MediaPlayer()
+            player = mp
+            mp.setDataSource(f.absolutePath)
+            mp.setOnCompletionListener {
+                speaking = false
+                handler.postDelayed({ listen() }, 500)
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                speaking = false
+                handler.postDelayed({ listen() }, 500)
+                true
+            }
+            mp.prepare()
+            mp.start()
+        } catch (e: Exception) {
+            note("ድምፅ ማጫወት ስህተት: ${e.message}")
+            speaking = false
+            handler.postDelayed({ listen() }, 800)
+        }
     }
 
     private fun screenOff(heard: String) {
@@ -482,29 +612,55 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
 
     private fun say(heard: String, reply: String, speech: String = reply) {
         lastReply = reply
-        status(if (ttsReady) "እየተናገርኩ ነው..." else "የአማርኛ ድምፅ የለም፣ ጽሑፉን አንብብ")
+        val canSpeak = ttsReady || apiKey().isNotBlank()
+        status(if (canSpeak) "እየተናገርኩ ነው..." else "ድምፅ የለም፣ ጽሑፉን አንብብ")
         speak(speech)
     }
 
     private fun speak(text: String) {
-        if (!ttsReady) {
+        if (ttsReady) {
+            speaking = true
+            val id = ++speakSeq
+            val r = tts.speak(text.replace(Regex("[*#_`]"), ""), TextToSpeech.QUEUE_FLUSH, null, "y")
+            if (r != TextToSpeech.SUCCESS) {
+                speaking = false
+                handler.postDelayed({ listen() }, 800)
+                return
+            }
+            handler.postDelayed({
+                if (speaking && speakSeq == id) {
+                    speaking = false
+                    listen()
+                }
+            }, 25000)
+            return
+        }
+        val key = apiKey()
+        if (key.isBlank()) {
             handler.postDelayed({ listen() }, 1500)
             return
         }
         speaking = true
         val id = ++speakSeq
-        val r = tts.speak(text.replace(Regex("[*#_`]"), ""), TextToSpeech.QUEUE_FLUSH, null, "y")
-        if (r != TextToSpeech.SUCCESS) {
-            speaking = false
-            handler.postDelayed({ listen() }, 800)
-            return
-        }
+        Thread {
+            val wav = ttsGemini(key, text)
+            handler.post {
+                if (!speaking || speakSeq != id) return@post
+                if (wav != null) {
+                    playWav(wav)
+                } else {
+                    note(ttsErr.take(70))
+                    speaking = false
+                    handler.postDelayed({ listen() }, 800)
+                }
+            }
+        }.start()
         handler.postDelayed({
             if (speaking && speakSeq == id) {
                 speaking = false
                 listen()
             }
-        }, 25000)
+        }, 45000)
     }
 
     override fun onDestroy() {
@@ -513,6 +669,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
             unregisterReceiver(screenReceiver)
         } catch (e: Exception) {
         }
+        player?.release()
         if (available) recognizer.destroy()
         tts.shutdown()
         cpuLock?.release()
