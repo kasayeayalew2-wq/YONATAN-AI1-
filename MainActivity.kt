@@ -5,25 +5,41 @@ import android.app.Activity
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 
 class MainActivity : Activity() {
 
     private lateinit var tv: TextView
     private lateinit var btn: Button
+    private lateinit var keyBtn: Button
     private var askedPerm = false
     private var askedAdmin = false
     private var askedBattery = false
+
+    private fun prefs(): SharedPreferences = getSharedPreferences("yonatan", MODE_PRIVATE)
+
+    private fun keySaved(): Boolean {
+        return !prefs().getString("gemini_key", "").isNullOrBlank()
+    }
+
+    private fun keyLabel(): String {
+        return if (keySaved()) "ቁልፍ ተቀምጧል (ለመቀየር አዲስ ለጥፍ)" else "ቁልፍ አስቀምጥ"
+    }
 
     private fun label(): String {
         return if (YonatanService.lang == "am-ET") {
@@ -40,6 +56,7 @@ class MainActivity : Activity() {
             WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                 WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
         )
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
 
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
@@ -59,9 +76,35 @@ class MainActivity : Activity() {
             btn.text = label()
         }
 
+        val keyBox = EditText(this)
+        keyBox.hint = "Gemini API ቁልፍ እዚህ ለጥፍ"
+        keyBox.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        keyBox.setSingleLine(true)
+
+        keyBtn = Button(this)
+        keyBtn.textSize = 20f
+        keyBtn.text = keyLabel()
+        keyBtn.setOnClickListener {
+            val k = keyBox.text.toString().trim()
+            if (k.isNotEmpty()) {
+                prefs().edit().putString("gemini_key", k).apply()
+                keyBox.setText("")
+                keyBtn.text = keyLabel()
+                Toast.makeText(this, "ቁልፉ ተቀምጧል", Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(this, "መጀመሪያ ቁልፉን ለጥፍ", Toast.LENGTH_LONG).show()
+            }
+        }
+
         box.addView(tv)
         box.addView(btn)
-        setContentView(box)
+        box.addView(keyBox)
+        box.addView(keyBtn)
+
+        val sv = ScrollView(this)
+        sv.isFillViewport = true
+        sv.addView(box)
+        setContentView(sv)
 
         YonatanService.onText = { heard, status ->
             runOnUiThread {

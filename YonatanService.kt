@@ -28,6 +28,10 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.telecom.TelecomManager
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -46,8 +50,19 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     private var ttsReady = false
     private var available = true
     private var lastHeard = ""
+    private var lastReply = ""
     private var lastStatus = ""
     private var lastEvent = 0L
+    private var speakSeq = 0
+
+    @Volatile
+    private var speaking = false
+
+    @Volatile
+    private var thinking = false
+
+    private val history = ArrayList<Pair<String, String>>()
+    private val models = listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash")
     private val logBuf = ArrayList<String>()
     private var cpuLock: PowerManager.WakeLock? = null
     private val skip = setOf("ደውል", "ደውልልኝ", "ደውልለት", "ደውልላት", "ለ", "call", "ስልክ")
@@ -77,9 +92,13 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
+    private fun refresh() {
+        onText?.invoke(lastHeard, "መልስ:\n$lastReply\n\n[$lastStatus]")
+    }
+
     private fun status(s: String) {
         lastStatus = s
-        onText?.invoke(lastHeard, s)
+        refresh()
     }
 
     private fun note(s: String) {
@@ -87,7 +106,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         logBuf.add("$t $s")
         while (logBuf.size > 8) logBuf.removeAt(0)
         logText = logBuf.joinToString("\n")
-        onText?.invoke(lastHeard, lastStatus)
+        refresh()
     }
 
     override fun onCreate() {
@@ -125,21 +144,24 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         registerReceiver(screenReceiver, f)
     }
 
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
+    override fun onInit(st: Int) {
+        if (st == TextToSpeech.SUCCESS) {
             val r = tts.setLanguage(Locale.forLanguageTag("am-ET"))
             ttsReady = r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
                 override fun onDone(utteranceId: String?) {
-                    listen()
+                    speaking = false
+                    handler.postDelayed({ listen() }, 500)
                 }
 
                 override fun onError(utteranceId: String?) {
-                    listen()
+                    speaking = false
+                    handler.postDelayed({ listen() }, 500)
                 }
             })
         }
+        note(if (ttsReady) "የአማርኛ ድምፅ አለ" else "የአማርኛ ድምፅ የለም፣ መልስ በጽሑፍ ብቻ")
         if (available) {
             listen()
             handler.postDelayed(watchdog, 15000)
@@ -162,7 +184,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
 
     private fun listen() {
         handler.post {
-            if (!available) return@post
+            if (!available || speaking || thinking) return@post
             val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
@@ -234,6 +256,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
 
     override fun onResults(results: Bundle?) {
         lastEvent = System.currentTimeMillis()
+        if (thinking || speaking) return
         val text = results
             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()
@@ -258,8 +281,107 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
             screen && off -> screenOff(text)
             screen && on -> screenOn(text)
             has(t, "ደውል", "call") -> doCall(text, t)
-            else -> say(text, "አልገባኝም፣ እባክህ ድገመው")
+            else -> chat(text)
         }
+    }
+
+    private fun chat(text: String) {
+        val key = getSharedPreferences("yonatan", Context.MODE_PRIVATE)
+            .getString("gemini_key", "") ?: ""
+        if (key.isBlank()) {
+            say(text, "የGemini ቁልፍ አልገባም። በአፑ ውስጥ ቁልፉን ለጥፈህ አስቀምጥ።")
+            return
+        }
+        thinking = true
+        status("እያሰብኩ ነው...")
+        note("ወደ Gemini ላክሁ")
+        val msgs = ArrayList<Pair<String, String>>(history)
+        msgs.add(Pair("user", text))
+        Thread {
+            val result = askGemini(key, msgs)
+            handler.post {
+                thinking = false
+                if (result.first) {
+                    history.add(Pair("user", text))
+                    history.add(Pair("model", result.second))
+                    while (history.size > 12) {
+                        history.removeAt(0)
+                        history.removeAt(0)
+                    }
+                    note("መልስ ደረሰ")
+                    say(text, result.second)
+                } else {
+                    note(result.second.take(60))
+                    say(text, result.second, "ስህተት አጋጥሟል፣ ስክሪኑን ተመልከት")
+                }
+            }
+        }.start()
+    }
+
+    private fun askGemini(key: String, msgs: List<Pair<String, String>>): Pair<Boolean, String> {
+        val sys = "You are YONATAN AI, a warm, close friend of Yonatan. " +
+            "Always answer in Amharic (Ethiopic script) unless he speaks another language. " +
+            "You talk by voice, so answer in one to three short, natural sentences, like a friend. " +
+            "No lists, no markdown, no emojis. " +
+            "If he asks you to make a call or turn the screen on or off, tell him to say a command like: " +
+            "ስክሪን አጥፋ, ስክሪን አብራ, or the contact name followed by ደውል."
+        val contents = JSONArray()
+        for (m in msgs) {
+            contents.put(
+                JSONObject()
+                    .put("role", m.first)
+                    .put("parts", JSONArray().put(JSONObject().put("text", m.second)))
+            )
+        }
+        val body = JSONObject()
+            .put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys)))
+            )
+            .put("contents", contents)
+            .put("generationConfig", JSONObject().put("maxOutputTokens", 1024))
+        var lastErr = "ስህተት"
+        for (model in models) {
+            try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                val c = url.openConnection() as HttpURLConnection
+                c.requestMethod = "POST"
+                c.connectTimeout = 15000
+                c.readTimeout = 30000
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json")
+                c.setRequestProperty("x-goog-api-key", key)
+                c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                val code = c.responseCode
+                val stream = if (code in 200..299) c.inputStream else c.errorStream
+                val resp = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                if (code in 200..299) {
+                    val parts = JSONObject(resp)
+                        .getJSONArray("candidates")
+                        .getJSONObject(0)
+                        .getJSONObject("content")
+                        .getJSONArray("parts")
+                    val sb = StringBuilder()
+                    for (i in 0 until parts.length()) {
+                        sb.append(parts.getJSONObject(i).optString("text", ""))
+                    }
+                    val t = sb.toString().trim()
+                    if (t.isNotEmpty()) return Pair(true, t)
+                    lastErr = "ባዶ መልስ መጣ ($model)"
+                } else {
+                    var msg = resp
+                    try {
+                        msg = JSONObject(resp).getJSONObject("error").getString("message")
+                    } catch (e: Exception) {
+                    }
+                    lastErr = "ስህተት $code: ${msg.take(160)}"
+                    if (code == 400 || code == 401 || code == 403) return Pair(false, lastErr)
+                }
+            } catch (e: Exception) {
+                return Pair(false, "ስህተት: ${e.message}")
+            }
+        }
+        return Pair(false, lastErr)
     }
 
     private fun screenOff(heard: String) {
@@ -358,13 +480,31 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         tm.placeCall(Uri.fromParts("tel", number, null), Bundle())
     }
 
-    private fun say(heard: String, reply: String) {
-        status(reply)
-        if (ttsReady) {
-            tts.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "y")
-        } else {
+    private fun say(heard: String, reply: String, speech: String = reply) {
+        lastReply = reply
+        status(if (ttsReady) "እየተናገርኩ ነው..." else "የአማርኛ ድምፅ የለም፣ ጽሑፉን አንብብ")
+        speak(speech)
+    }
+
+    private fun speak(text: String) {
+        if (!ttsReady) {
             handler.postDelayed({ listen() }, 1500)
+            return
         }
+        speaking = true
+        val id = ++speakSeq
+        val r = tts.speak(text.replace(Regex("[*#_`]"), ""), TextToSpeech.QUEUE_FLUSH, null, "y")
+        if (r != TextToSpeech.SUCCESS) {
+            speaking = false
+            handler.postDelayed({ listen() }, 800)
+            return
+        }
+        handler.postDelayed({
+            if (speaking && speakSeq == id) {
+                speaking = false
+                listen()
+            }
+        }, 25000)
     }
 
     override fun onDestroy() {
