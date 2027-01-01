@@ -66,7 +66,7 @@ class MainActivity : Activity() {
         tv = TextView(this)
         tv.textSize = 22f
         tv.gravity = Gravity.CENTER
-        tv.text = "YONATAN AI"
+        tv.text = "YONATAN AI ስሪት 6"
 
         btn = Button(this)
         btn.textSize = 20f
@@ -108,7 +108,7 @@ class MainActivity : Activity() {
 
         YonatanService.onText = { heard, status ->
             runOnUiThread {
-                tv.text = "ሰማሁ:\n$heard\n\n$status\n\n— ታሪክ —\n${YonatanService.logText}"
+                tv.text = "ስሪት 6\n\nሰማሁ:\n$heard\n\n$status\n\n— ታሪክ —\n${YonatanService.logText}"
                 btn.text = label()
             }
         }

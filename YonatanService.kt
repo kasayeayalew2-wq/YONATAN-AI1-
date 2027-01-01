@@ -57,6 +57,10 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     private var lastStatus = ""
     private var lastEvent = 0L
     private var speakSeq = 0
+    private var listening = false
+    private var lastErrName = ""
+    private val listenRunnable = Runnable { startNow() }
+    private val rebuildRunnable = Runnable { restartRecognizer() }
     private var player: MediaPlayer? = null
 
     @Volatile
@@ -82,7 +86,8 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
             } else if (intent?.action == Intent.ACTION_SCREEN_ON) {
                 note("ስክሪን በራ")
             }
-            handler.postDelayed({ restartRecognizer() }, 1500)
+            handler.removeCallbacks(rebuildRunnable)
+            handler.postDelayed(rebuildRunnable, 1500)
         }
     }
 
@@ -165,12 +170,12 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
                 override fun onStart(utteranceId: String?) {}
                 override fun onDone(utteranceId: String?) {
                     speaking = false
-                    handler.postDelayed({ listen() }, 500)
+                    listen(500)
                 }
 
                 override fun onError(utteranceId: String?) {
                     speaking = false
-                    handler.postDelayed({ listen() }, 500)
+                    listen(500)
                 }
             })
         }
@@ -185,6 +190,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
 
     private fun restartRecognizer() {
         if (!available) return
+        listening = false
         try {
             recognizer.destroy()
         } catch (e: Exception) {
@@ -192,19 +198,23 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         recognizer = SpeechRecognizer.createSpeechRecognizer(this)
         recognizer.setRecognitionListener(this)
         lastEvent = System.currentTimeMillis()
-        listen()
+        listen(800)
     }
 
-    private fun listen() {
-        handler.post {
-            if (!available || speaking || thinking) return@post
-            val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
-            i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            recognizer.startListening(i)
-        }
+    private fun listen(delay: Long = 300) {
+        handler.removeCallbacks(listenRunnable)
+        handler.postDelayed(listenRunnable, delay)
+    }
+
+    private fun startNow() {
+        if (!available || speaking || thinking || listening) return
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+        listening = true
+        recognizer.startListening(i)
     }
 
     private fun errName(e: Int): String {
@@ -247,28 +257,36 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
 
     override fun onError(error: Int) {
         lastEvent = System.currentTimeMillis()
+        listening = false
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
             note("ማይክ ፍቃድ የለም")
             status("ስህተት: ማይክ ፍቃድ የለም")
             return
         }
-        recognizer.cancel()
-        if (error == 12 || error == 13) {
-            lang = "en-US"
-            note("ቋንቋ ስህተት ${errName(error)} → English")
-            status("ስህተት: ${errName(error)}። ወደ English ቀየርኩ")
-            handler.postDelayed({ listen() }, 1500)
-            return
+        val name = errName(error)
+        if (name != lastErrName &&
+            error != SpeechRecognizer.ERROR_NO_MATCH &&
+            error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+        ) {
+            note("ስህተት $name")
         }
-        if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-            note("ስህተት ${errName(error)}")
+        lastErrName = name
+        status("ስህተት: $name")
+        if (error == SpeechRecognizer.ERROR_CLIENT ||
+            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+            error == 11
+        ) {
+            handler.removeCallbacks(rebuildRunnable)
+            handler.postDelayed(rebuildRunnable, 2500)
+        } else {
+            listen(1000)
         }
-        status("ስህተት: ${errName(error)}")
-        handler.postDelayed({ listen() }, 1200)
     }
 
     override fun onResults(results: Bundle?) {
         lastEvent = System.currentTimeMillis()
+        listening = false
+        lastErrName = ""
         if (thinking || speaking) return
         val text = results
             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -441,7 +459,11 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
                         .getString("data")
                     return ensureWav(Base64.decode(data, Base64.DEFAULT))
                 } else {
-                    ttsErr = "ድምፅ ስህተት ${r.first}: ${errMessage(r.second).take(120)}"
+                    ttsErr = if (r.first == 429) {
+                        "የነጻ የድምፅ ገደብ አለቀ (429)፣ ጽሑፉን አንብብ"
+                    } else {
+                        "ድምፅ ስህተት ${r.first}: ${errMessage(r.second).take(120)}"
+                    }
                 }
             } catch (e: Exception) {
                 ttsErr = "ድምፅ ስህተት: ${e.message}"
@@ -498,11 +520,11 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
             mp.setDataSource(f.absolutePath)
             mp.setOnCompletionListener {
                 speaking = false
-                handler.postDelayed({ listen() }, 500)
+                listen(500)
             }
             mp.setOnErrorListener { _, _, _ ->
                 speaking = false
-                handler.postDelayed({ listen() }, 500)
+                listen(500)
                 true
             }
             mp.prepare()
@@ -510,7 +532,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         } catch (e: Exception) {
             note("ድምፅ ማጫወት ስህተት: ${e.message}")
             speaking = false
-            handler.postDelayed({ listen() }, 800)
+            listen(800)
         }
     }
 
@@ -624,7 +646,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
             val r = tts.speak(text.replace(Regex("[*#_`]"), ""), TextToSpeech.QUEUE_FLUSH, null, "y")
             if (r != TextToSpeech.SUCCESS) {
                 speaking = false
-                handler.postDelayed({ listen() }, 800)
+                listen(800)
                 return
             }
             handler.postDelayed({
@@ -637,7 +659,7 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
         }
         val key = apiKey()
         if (key.isBlank()) {
-            handler.postDelayed({ listen() }, 1500)
+            listen(1500)
             return
         }
         speaking = true
@@ -650,8 +672,9 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
                     playWav(wav)
                 } else {
                     note(ttsErr.take(70))
+                    status(ttsErr)
                     speaking = false
-                    handler.postDelayed({ listen() }, 800)
+                    listen(800)
                 }
             }
         }.start()
