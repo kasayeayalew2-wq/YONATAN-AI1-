@@ -163,8 +163,10 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
     }
 
     override fun onInit(st: Int) {
+        var code = -9
         if (st == TextToSpeech.SUCCESS) {
             val r = tts.setLanguage(Locale.forLanguageTag("am-ET"))
+            code = r
             ttsReady = r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
@@ -180,6 +182,8 @@ class YonatanService : Service(), RecognitionListener, TextToSpeech.OnInitListen
             })
         }
         note(if (ttsReady) "የታብሌቱ አማርኛ ድምፅ አለ" else "የታብሌቱ አማርኛ ድምፅ የለም፣ የGemini ድምፅ እጠቀማለሁ")
+        val engine = if (::tts.isInitialized) tts.defaultEngine else "?"
+        note("ሞተር: $engine st=$st lang=$code")
         if (available) {
             listen()
             handler.postDelayed(watchdog, 15000)
